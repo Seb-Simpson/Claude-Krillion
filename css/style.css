@@ -841,7 +841,7 @@ b { font-weight: 650; }
   font: italic 400 clamp(20px, 5.5vw, 26px)/1.2 var(--serif); color: var(--ink-2);
 }
 .ds-banner {
-  position: absolute; left: 0; right: 0; top: 46%; z-index: 2; pointer-events: none;
+  position: absolute; left: 0; right: 0; top: 33%; z-index: 2; pointer-events: none;
   display: grid; justify-items: center; gap: 2px; padding: 14px 20px 16px;
   background: color-mix(in srgb, var(--ink) 90%, transparent); color: var(--paper);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--t-outlier) 60%, transparent), 0 18px 40px -18px rgb(0 0 0 / .6);
