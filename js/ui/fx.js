@@ -1,7 +1,7 @@
 // Game-feel effects: one shared particle canvas plus small WAAPI helpers.
 // Everything animates transform/opacity only, and becomes a no-op (or a plain
 // fade) under reduced motion.
-import { reducedMotion } from './util.js';
+import { reducedMotion, calmMotion } from './util.js';
 
 /* ---------------------------------------------------------------- */
 /* Colour helpers                                                    */
@@ -93,6 +93,7 @@ function kick() { if (!raf) raf = requestAnimationFrame(loop); }
  */
 export function burst(x, y, { colors = ['#f07a2a'], count = 20, speed = 6, spread = Math.PI * 2, angle = -Math.PI / 2, gravity = 0.16, life = 900, size = 3.2, drag = 0.94, delay = 0 } = {}) {
   if (reducedMotion() || count <= 0) return;
+  if (calmMotion()) { count = Math.min(10, Math.ceil(count * 0.25)); speed *= 0.6; size *= 0.9; }
   ensureCanvas();
   const now = performance.now() + delay;
   for (let i = 0; i < count; i++) {
@@ -112,6 +113,7 @@ export function burst(x, y, { colors = ['#f07a2a'], count = 20, speed = 6, sprea
 /** Expanding ring from (x, y). */
 export function shockwave(x, y, { color = '#f07a2a', r0 = 8, r1 = 120, width = 3, dur = 650, alpha = 0.85, delay = 0 } = {}) {
   if (reducedMotion()) return;
+  if (calmMotion()) r1 = r0 + (r1 - r0) * 0.6;
   ensureCanvas();
   rings.push({ x, y, color, r0, r1, width, dur, alpha, t0: performance.now() + delay });
   kick();
@@ -125,7 +127,7 @@ export { center };
 
 /** Decaying horizontal shake (translateX only). */
 export function shake(el, { amp = 8, ms = 420, axis = 'x' } = {}) {
-  if (!el || reducedMotion()) return;
+  if (!el || calmMotion()) return;
   const frames = [];
   const n = 8;
   for (let i = 0; i <= n; i++) {

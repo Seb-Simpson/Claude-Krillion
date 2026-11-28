@@ -1,6 +1,6 @@
 // Screens + game controller. All engine/data/sound access goes through `ctx`
 // (assembled in js/main.js from the real modules).
-import { $, $$, esc, html, sleep, fmtDate, fmtCountdown, countUp, flash, toast, pct, reducedMotion, setReducedMotion } from './util.js';
+import { $, $$, esc, html, sleep, fmtDate, fmtCountdown, countUp, flash, toast, pct, reducedMotion, calmMotion, setMotion } from './util.js';
 import { heroField, revealField, constellation, setTierRing } from './dots.js';
 import { ICON, openDialog, closeAll, howToPlay, statsDialog, statsPanel, settingsDialog, tierChip } from './dialogs.js';
 import * as fx from './fx.js';
@@ -104,7 +104,7 @@ function haptic(pattern) {
 
 function applySettings(s) {
   applyTheme(s.theme);
-  setReducedMotion(s.reducedMotion);
+  setMotion(s.motion);
   try { ctx.sound.setMuted(!s.sound); } catch { /* ignore */ }
   document.documentElement.classList.toggle('relaxed', !!s.relaxed);
 }
@@ -158,6 +158,7 @@ function mount(node, { focus } = {}) {
   stopClock();
   clearInterval(countdownTimer);
   drift?.destroy(); drift = null;
+  revealScene?.destroy(); revealScene = null; moment = null;
   screen.replaceChildren(node);
   scrollTo(0, 0);
   screen.onclick = onScreenClick;
@@ -355,16 +356,10 @@ function progressDots() {
   return `<ol class="progress" aria-label="Progress">${items.join('')}</ol>`;
 }
 
-/** Persistent Drift track on game + reveal screens (band on phones, rail on wide desktops). */
+/** Compact Drift band under the top bar during a round (full width on every size). */
 function mountDrift(node) {
-  const rail = matchMedia('(min-width: 1100px)').matches;
-  drift = createDrift({
-    orient: rail ? 'v' : 'h', size: 'band', seed: `drift-${session.mode}-${session.day ?? session.set}`,
-    onMilestone: () => { sfx('streak', { count: 0 }); haptic(20); },
-  });
-  const host = $('.drift-host', node);
-  host.classList.toggle('is-rail', rail);
-  host.appendChild(drift.el);
+  drift = createDrift({ size: 'band', seed: `drift-${session.mode}-${session.day ?? session.set}` });
+  $('.drift-host', node).appendChild(drift.el);
   const score = session.game.totalScore();
   drift.set(score);
   setTint(score, { instant: true });
@@ -428,7 +423,7 @@ function renderRound({ revealOnly = false } = {}) {
     </section>`);
   mount(node, { focus: '#answer' });
   mountDrift(node);
-  if (revealOnly) { showReveal(st.rounds[st.roundIndex], { instant: false }); return; }
+  if (revealOnly) { showReveal(st.rounds[st.roundIndex], { resumed: true }); return; }
 
   const input = $('#answer', node);
   const form = $('.answer-form', node);
@@ -579,7 +574,7 @@ function onSubmit() {
   hideSuggestion();
   if (m.kind === 'accept' && res.round) {
     acceptFx(input, value, res.round);
-    return endRound(res.round, { delay: reducedMotion() ? 350 : 900, keepDock: true });
+    return endRound(res.round, { delay: reducedMotion() ? 250 : 560, keepDock: true });
   }
   if (res.message === 'already-tried') {
     setFeedback('Already tried \u2014 that one\u2019s free.', 'near');
@@ -675,7 +670,7 @@ function onConfirm() {
   if (!res?.round) return;
   hideSuggestion();
   acceptFx(input, input.value.trim(), res.round);
-  endRound(res.round, { delay: reducedMotion() ? 350 : 900, keepDock: true });
+  endRound(res.round, { delay: reducedMotion() ? 250 : 560, keepDock: true });
 }
 
 function clearHeat() {
@@ -700,8 +695,7 @@ function acceptFx(input, value, round) {
   const hitStop = reducedMotion() ? 0 : 80;
   setTimeout(() => {
     if (!form.isConnected) return;
-    sfx(`accept-${tierId}`);
-    haptic(fx.HAPTIC[tierId] ?? 15);
+    haptic(12);
     const { x, y, r } = fx.center(form);
     fx.flood(form, color, { scale: 0.8 + rank * 0.25 });
     fx.shockwave(x, y, { color, r0: r.height / 2, r1: 90 + rank * 55, width: 2 + rank, dur: 520 + rank * 90 });
@@ -781,7 +775,10 @@ function asAnswer(a) {
   return a;
 }
 
-function showReveal(round, { instant = false } = {}) {
+let moment = null;      // the Drift moment while it is playing (Enter skips it)
+let revealScene = null; // the reveal's scene, destroyed on the next mount
+
+function showReveal(round, { resumed = false } = {}) {
   const g = session.game;
   const st = g.state;
   const idx = st.rounds.indexOf(round) >= 0 ? st.rounds.indexOf(round) : st.roundIndex;
@@ -823,11 +820,10 @@ function showReveal(round, { instant = false } = {}) {
 
   const stage = $('.play-stage', screen);
   const dock = $('.dock', screen);
-  const field = revealField(round.tierId, `${prompt.id}`);
   const node = html(`
     <div class="reveal tier-${esc(round.tierId)}">
       <p class="rv-prompt">${esc(prompt.prompt)}</p>
-      <figure class="rv-field"></figure>
+      <div class="rv-moment"></div>
       <div class="rv-result">
         <h2 class="rv-answer${answer ? '' : ' is-miss'}">${answer ? esc(answer.name) : esc(endedText)}</h2>
         ${corrected ? `<p class="rv-corrected">Corrected from “${esc(corrected)}”</p>` : ''}
@@ -838,34 +834,72 @@ function showReveal(round, { instant = false } = {}) {
       </div>
       ${others}
     </div>`);
-  $('.rv-field', node).appendChild(field.svg);
   stage.replaceChildren(node);
+  $('.play', screen)?.classList.add('is-revealing');
   stage.scrollTop = 0;
   $('.progress', screen).outerHTML = progressDots();
 
   dock.className = 'dock dock-reveal';
-  dock.innerHTML = `<button class="btn btn-primary btn-block btn-lg" data-act="next" data-silent>${isLast ? 'See your results' : 'Next prompt'}<kbd class="kbd">Enter</kbd></button>`;
+  const nextLabel = isLast ? 'See your results' : 'Next prompt';
+  dock.innerHTML = `<button class="btn btn-primary btn-block btn-lg" data-act="next" data-silent><span class="next-label">Skip</span><kbd class="kbd">Enter</kbd></button>`;
   const nextBtn = $('[data-act="next"]', dock);
-  nextBtn.disabled = true;
-  setTimeout(() => { nextBtn.disabled = false; nextBtn.focus({ preventScroll: true }); }, instant || reducedMotion() ? 50 : 450);
+  const label = $('.next-label', nextBtn);
 
-  // Choreography: whoosh, dot flies out, lands with the tier sound.
+  // The Drift moment: your dot flies out by the points you just earned.
+  const total = g.totalScore();
+  const before = Math.max(0, total - (round.points || 0));
+  const scene = createDrift({
+    size: 'scene', seed: `drift-${session.mode}-${session.day ?? session.set}`,
+    onMilestone: () => { sfx('streak', { count: 0 }); haptic([20, 40, 30]); },
+  });
+  $('.rv-moment', node).appendChild(scene.el);
+  revealScene = scene;
+  scene.el.addEventListener('click', () => { if (moment) scene.skip(); });
   const pts = $('[data-pts]', node);
   const resEl = $('.rv-result', node);
-  const run = async () => {
-    if (answer) sfx('reveal');
-    await field.play({});
+  const settle = () => {
+    moment = null;
+    if (!node.isConnected) return;
     resEl.classList.add('in');
-    if (answer && field.dot?.isConnected) {
-      const rank = fx.rankOf(round.tierId);
-      const c = fx.center(field.dot);
-      const color = fx.tierColor(round.tierId);
-      fx.shockwave(c.x, c.y, { color, r0: 6, r1: 26 + rank * 9, width: 2, dur: 600 });
-      if (rank >= 3) fx.burst(c.x, c.y, { colors: [color, fx.tierColor('outlier')], count: 6 + rank * 4, speed: 2.4, life: 650, size: 2 });
-      if (instant) sfx(`accept-${round.tierId}`);
-    }
-    countUp(pts, round.points || 0, { ms: 500 });
+    countUp(pts, round.points || 0, { ms: 450 });
     node.classList.add('done');
+    label.textContent = nextLabel;
+    nextBtn.classList.add('is-ready');
+  };
+
+  if (resumed) {
+    scene.set(total);
+    setTint(total, { instant: true });
+    settle();
+    nextBtn.focus({ preventScroll: true });
+    return;
+  }
+  scene.set(before);
+  nextBtn.disabled = true;
+  setTimeout(() => { nextBtn.disabled = false; nextBtn.focus({ preventScroll: true }); }, 120);
+  moment = scene;
+
+  const run = async () => {
+    await sleep(reducedMotion() ? 0 : 140);
+    if (answer && (round.points || 0) > 0) {
+      const color = fx.tierColor(round.tierId);
+      scene.gain(`+${round.points}`, round.tierId === 'crowd' ? fx.cssVar('--ink-2') : color);
+      sfx('reveal');
+      let lastTick = before;
+      setTint(total);
+      await scene.travelTo(total, round.tierId, {
+        strength: 0.6 + fx.rankOf(round.tierId) * 0.25,
+        onProgress: (v) => { if (v - lastTick >= 7) { lastTick = v; sfx('type'); } },
+      });
+      if (!node.isConnected) return;
+      // landing: the tier's chime, haptics, a little pop of the HUD
+      sfx(`accept-${round.tierId}`);
+      haptic(fx.HAPTIC[round.tierId] ?? 15);
+      fx.pop($('.ds-total', scene.el), { from: 1, peak: 1.12, ms: 380 });
+    } else {
+      await scene.driftBack({ caption: answer ? 'A small step' : 'Drifting with the crowd' });
+    }
+    settle();
   };
   run();
 }
@@ -873,6 +907,7 @@ function showReveal(round, { instant = false } = {}) {
 function onNext() {
   const g = session?.game;
   if (!g) return;
+  if (moment) { moment.skip(); return; }
   const st = g.state;
   const isLast = st.roundIndex >= 6 || st.status === 'done';
   if (isLast) { if (st.status !== 'done') { try { g.next(); } catch { /* ignore */ } } return finish(); }
@@ -992,7 +1027,8 @@ function renderSummary({ fresh }) {
   if (isDaily) startCountdown(node);
 
   // The Drift: retrace today's journey away from the crowd.
-  drift = createDrift({ orient: 'h', size: 'full', seed: `drift-sum-${session.day ?? session.set}`, onMilestone: () => sfx('streak', { count: 0 }) });
+  drift = createDrift({ size: 'scene', hud: false, seed: `drift-sum-${session.day ?? session.set}`, onMilestone: () => { sfx('streak', { count: 0 }); haptic(20); } });
+  drift.el.addEventListener('click', () => drift?.skip());
   $('.sum-drift', node).appendChild(drift.el);
   const total = $('[data-total]', node);
   const steps = [];

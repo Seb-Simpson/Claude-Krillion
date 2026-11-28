@@ -201,16 +201,25 @@ export function settingsDialog(ctx, onChange) {
             <label><input type="radio" name="theme" value="${t}" ${theme === t ? 'checked' : ''}><span>${t === 'auto' ? 'System' : t[0].toUpperCase() + t.slice(1)}</span></label>`).join('')}
         </div>
       </fieldset>
+      <fieldset class="setting setting-theme">
+        <legend class="setting-label">Motion</legend>
+        <div class="seg" role="radiogroup">
+          ${[['full', 'Full'], ['calm', 'Calm'], ['off', 'Off']].map(([v, l]) => `
+            <label><input type="radio" name="motion" value="${v}" ${s.motion === v ? 'checked' : ''}><span>${l}</span></label>`).join('')}
+        </div>
+        <p class="setting-hint seg-hint">Calm keeps the rewards but drops shake, parallax and big bursts. Off makes everything jump into place.</p>
+      </fieldset>
       ${sw('sound', 'Sound', 'Clicks, ticks and tier chimes')}
       ${sw('haptics', 'Vibration', 'On phones that support it')}
       ${sw('relaxed', 'Relaxed mode', 'No timer. Streaks still count.')}
-      ${sw('reducedMotion', 'Reduce motion', 'Calmer animations')}
+
     </form>
     <p class="muted small settings-foot">Your progress is saved in this browser only.</p>`;
   const dlg = openDialog('dlg-settings', 'Settings', body);
   dlg.addEventListener('change', (e) => {
     const t = e.target;
     if (t.name === 'theme') onChange({ theme: t.value });
+    else if (t.name === 'motion') onChange({ motion: t.value });
     else if (t.dataset.key) onChange({ [t.dataset.key]: t.checked });
   });
   return dlg;
