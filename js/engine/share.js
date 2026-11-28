@@ -12,6 +12,9 @@ export function shareText({ day, rounds = [], score, url, max = MAX_SCORE } = {}
   const tiers = rounds.map((r) => tierById(typeof r === 'string' ? r : r && r.tierId) || tierById('miss'));
   const total = score ?? rounds.reduce((s, r, i) => s + (typeof r === 'string' ? tiers[i].points : (r && r.points) || 0), 0);
   const lines = [`Outlier #${day} · ${total}/${max}`, tiers.map((t) => t.emoji).join('')];
+  const won = rounds.filter((r) => r && r.push === 'won').length;
+  const bust = rounds.filter((r) => r && r.push === 'bust').length;
+  if (won || bust) lines.push(`Pushed my luck: ${won ? `⏫${won}` : ''}${won && bust ? ' ' : ''}${bust ? `💥${bust}` : ''}`);
   if (url) lines.push(String(url));
   return lines.join('\n');
 }

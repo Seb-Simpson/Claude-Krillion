@@ -23,6 +23,8 @@ export const TIERS = Object.freeze([
     blurb: 'The "obscure" answer everybody reaches for. A trap, and you walked in.' },
   { id: 'miss', label: 'Miss', min: null, max: null, points: 0, emoji: '⬛', color: '#3a3f4a',
     blurb: 'No valid answer this round.' },
+  { id: 'bust', label: 'Bust', min: null, max: null, points: 0, emoji: '💥', color: '#d9463b',
+    blurb: 'You pushed your luck and it ran out. Fortune favours the bold — usually.' },
 ].map((t) => Object.freeze(t)));
 
 export const MAX_SCORE = 700;

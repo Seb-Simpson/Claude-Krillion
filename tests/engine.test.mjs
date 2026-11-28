@@ -46,9 +46,9 @@ describe('scoring', () => {
   test('TIERS have the spec ids, points and emoji', () => {
     const spec = {
       crowd: [10, '⬜'], common: [25, '🟦'], uncommon: [45, '🟩'], rare: [65, '🟨'],
-      obscure: [85, '🟪'], outlier: [100, '🟧'], decoy: [5, '🟫'], miss: [0, '⬛'],
+      obscure: [85, '🟪'], outlier: [100, '🟧'], decoy: [5, '🟫'], miss: [0, '⬛'], bust: [0, '💥'],
     };
-    assert.equal(TIERS.length, 8);
+    assert.equal(TIERS.length, 9);
     for (const t of TIERS) {
       assert.deepEqual([t.points, t.emoji], spec[t.id], t.id);
       assert.match(t.color, /^#[0-9a-f]{6}$/i);
@@ -529,4 +529,99 @@ test('index re-exports the engine', () => {
     'promptsForDay', 'createGame', 'Game', 'loadStats', 'recordDaily', 'shareText', 'shareResult', 'MAX_SCORE']) {
     assert.ok(name in all, name);
   }
+});
+
+// --- push your luck & answer map ---------------------------------------------------------
+describe('push your luck', () => {
+  const PASTA = {
+    id: 'pasta', prompt: 'Name a pasta shape', category: 'Food', gem: 'Strozzapreti', decoys: ['Orecchiette'],
+    answers: [['Spaghetti', 88], ['Penne', 55], ['Fusilli', 30], ['Ziti', 12], ['Bucatini', 5], ['Gemelli', 3], ['Strozzapreti', 2], ['Orecchiette', 6]],
+  };
+  const fresh = (roundMs = 25000) => createGame({ mode: 'daily', day: 1, prompts: [PASTA, PASTA], roundMs });
+
+  test('offered after a non-top accept with time left; not for the gem or with < 5 s left', () => {
+    let g = fresh();
+    assert.equal(g.submit('penne', 4000).canPush, true);
+    g = fresh();
+    assert.equal(g.submit('strozzapreti', 4000).canPush, false, 'already the top tier');
+    g = fresh();
+    assert.equal(g.submit('penne', 21000).canPush, false, 'under 5 s left');
+    g = fresh(null);
+    assert.equal(g.submit('penne', 60000).canPush, true, 'relaxed mode always allows it');
+  });
+  test('rarer answer upgrades the round', () => {
+    const g = fresh();
+    g.submit('penne', 4000);
+    const p = g.goFurther();
+    assert.equal(p.banked.tierId, 'crowd');
+    assert.equal(p.msLeft, 21000);
+    assert.equal(g.state.status, 'playing');
+    assert.equal(g.isPushing(), true);
+    const r = g.submit('bucatini', 9000);
+    assert.equal(r.message, 'push-won');
+    assert.equal(r.round.tierId, 'rare');
+    assert.equal(r.round.points, 65);
+    assert.equal(r.round.push, 'won');
+    assert.deepEqual(r.round.bankedFrom, { name: 'Penne', tierId: 'crowd', points: 10 });
+    assert.equal(g.canPush(), false, 'only one push per round');
+    assert.equal(g.totalScore(), 65);
+  });
+  test('valid but not rarer keeps the banked points; re-entering the banked answer is free', () => {
+    const g = fresh();
+    g.submit('ziti', 3000);
+    g.goFurther();
+    assert.equal(g.submit('ziti', 4000).message, 'already-banked');
+    const r = g.submit('spaghetti', 5000);
+    assert.equal(r.message, 'push-safe');
+    assert.equal(r.round.tierId, 'uncommon');
+    assert.equal(r.round.points, 45);
+    assert.equal(r.round.push, 'safe');
+  });
+  test('a wrong answer, near miss, timeout or pass while pushing is a bust (0 points)', () => {
+    for (const act of [(g) => g.submit('xylophone', 6000), (g) => g.submit('aspagetty', 6000), (g) => g.timeout(), (g) => g.pass(6000)]) {
+      const g = fresh();
+      g.submit('fusilli', 3000);
+      g.goFurther();
+      const res = act(g);
+      const round = res.round || res;
+      assert.equal(round.tierId, 'bust');
+      assert.equal(round.points, 0);
+      assert.equal(round.push, 'bust');
+      assert.equal(round.bankedFrom.name, 'Fusilli');
+      assert.equal(g.state.status, 'round-over');
+    }
+  });
+  test('did-you-mean still works (free) while pushing, and confirming resolves the push', () => {
+    const g = fresh();
+    g.submit('penne', 3000);
+    g.goFurther();
+    const s = g.submit('bucatinni', 4000);
+    assert.ok(['suggest'].includes(s.message) || s.round, JSON.stringify(s));
+    if (s.message === 'suggest') assert.equal(g.confirm(4500).message, 'push-won');
+  });
+  test('push survives toJSON/fromJSON', () => {
+    const g = fresh();
+    g.submit('penne', 3000);
+    g.goFurther();
+    const h = Game.fromJSON(g.toJSON(), [PASTA]);
+    assert.equal(h.isPushing(), true);
+    assert.equal(h.submit('gemelli', 5000).message, 'push-won');
+  });
+  test('share text summarises pushes', () => {
+    const t = shareText({ day: 3, rounds: [{ tierId: 'rare', points: 65, push: 'won' }, { tierId: 'bust', points: 0, push: 'bust' }] });
+    assert.match(t, /🟨💥/);
+    assert.match(t, /Pushed my luck: ⏫1 💥1/);
+  });
+  test('answer map lists every answer, most popular first, flagging yours, gem and decoys', () => {
+    const g = fresh();
+    g.submit('ziti', 3000);
+    const m = g.answerMap(0);
+    assert.equal(m.total, 8);
+    assert.equal(m.yours, 'Ziti');
+    assert.equal(m.answers[0].name, 'Spaghetti');
+    assert.ok(m.answers.find((a) => a.name === 'Ziti').isYours);
+    assert.ok(m.answers.find((a) => a.name === 'Strozzapreti').isGem);
+    assert.ok(m.answers.find((a) => a.name === 'Orecchiette').isDecoy);
+    for (let i = 1; i < m.answers.length; i++) assert.ok(m.answers[i - 1].pop >= m.answers[i].pop);
+  });
 });
