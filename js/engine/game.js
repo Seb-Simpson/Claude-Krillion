@@ -18,6 +18,29 @@ function freshRoundState(state) {
   state.nearMisses = {};
   state.guesses = [];
   state.elapsedMs = 0;
+  state.pending = null; // a "Did you mean …?" suggestion awaiting confirmation
+}
+
+/** Letters/digits only, for measuring how big a typo is relative to the answer. */
+const lettersLen = (s) => String(s || '').replace(/[^\p{L}\p{N}]/gu, '').length;
+
+/**
+ * Offer "Did you mean X?" only for a genuine spelling slip: a single unambiguous candidate,
+ * within ~30% of its letters, same first letter, and never for prefixes or partial (one-word-of-many) inputs —
+ * those would hand the player an answer they didn't really know.
+ */
+export function suggestionFor(match, rawInput) {
+  if (!match || match.kind !== 'near' || match.reason !== 'typo') return null;
+  const len = lettersLen(match.form || match.target?.name);
+  if (lettersLen(rawInput) < 4 || len < 4) return null;
+  if (match.distance > Math.max(1, Math.round(len * 0.3))) return null;
+  const compact = (t) => normalize(t).replace(/ /g, '');
+  const inC = compact(rawInput);
+  const tC = compact(match.form || match.target.name);
+  if (inC[0] !== tC[0]) return null;
+  // No auto-completing: a truncated start ("spaghe") or a much shorter input gets no suggestion.
+  if (tC.startsWith(inC) || inC.length < tC.length * 0.7) return null;
+  return { name: match.target.name, pop: match.target.pop };
 }
 
 function makeGame(state, prompts) {
@@ -57,7 +80,8 @@ function makeGame(state, prompts) {
      *  { match, message, round?, heat?, nearCount?, strikes, strikesLeft, ignored? }
      * heat (near misses only): 'hot' | 'warm' | 'tepid' — how close, never which letters.
      * message: 'accepted' | 'corrected' | 'close' | 'closer' | 'partial' | 'not-found' |
-     *          'already-tried' | 'strike-out' | 'empty' | 'ignored'
+     *          'suggest' | 'confirmed' | 'already-tried' | 'strike-out' | 'empty' | 'ignored'
+     * 'suggest' carries `suggestion` (answer name); submitting the same text again, or confirm(), accepts it.
      */
     submit(input, elapsedMs = 0) {
       if (state.status !== 'playing') {
@@ -68,6 +92,10 @@ function makeGame(state, prompts) {
       if (!k) {
         return { match: null, message: 'empty', ignored: true, strikes: state.strikes, strikesLeft: game.strikesLeft() };
       }
+      // Pressing Enter again on the same text confirms a pending "Did you mean …?".
+      if (state.pending && state.pending.key === k) return game.confirm(elapsedMs);
+      state.pending = null;
+
       const prompt = prompts[state.roundIndex];
       const match = matchAnswer(raw, buildIndex(prompt));
 
@@ -81,6 +109,24 @@ function makeGame(state, prompts) {
         return { match, round, message: match.via === 'typo' ? 'corrected' : 'accepted', strikes: state.strikes, strikesLeft: game.strikesLeft() };
       }
 
+      // Every guess that isn't accepted uses one of MAX_STRIKES (3) guesses — near misses included.
+      // Re-submitting the exact same (normalized) guess is free.
+      if (state.guesses.some((g) => g.kind !== 'accept' && keyOf(g.input) === k)) {
+        return { match: match.kind === 'near' ? { kind: 'near', reason: match.reason, heat: heatFor(match) } : match,
+          message: 'already-tried', repeat: true, strikes: state.strikes, strikesLeft: game.strikesLeft() };
+      }
+      // A clear spelling slip gets a suggestion to confirm, and costs no guess.
+      const suggestion = suggestionFor(match, raw);
+      if (suggestion) {
+        state.pending = { key: k, input: raw, answer: suggestion };
+        return { match: { kind: 'near', reason: match.reason, heat: heatFor(match), suggestion: suggestion.name },
+          heat: heatFor(match), suggestion: suggestion.name, message: 'suggest', strikes: state.strikes, strikesLeft: game.strikesLeft() };
+      }
+
+      state.strikes += 1;
+      const outOfGuesses = state.strikes >= MAX_STRIKES;
+      const endIfOut = () => endRound(prompt, { input: raw, answer: null, tierId: 'miss', points: 0, ms: elapsedMs, endedBy: 'strikes' });
+
       if (match.kind === 'near') {
         // Never leak letters, length or the target itself to the UI: only how warm the guess is.
         const name = match.target.name;
@@ -89,21 +135,39 @@ function makeGame(state, prompts) {
         const heat = heatFor(match);
         const out = { kind: 'near', reason: match.reason, heat };
         state.guesses.push({ input: raw, kind: 'near' });
+        if (outOfGuesses) {
+          return { match: out, heat, nearCount: count, round: endIfOut(), message: 'strike-out', strikes: state.strikes, strikesLeft: 0 };
+        }
         const message = match.reason === 'partial' ? 'partial' : (count >= 2 ? 'closer' : 'close');
         return { match: out, heat, nearCount: count, message, strikes: state.strikes, strikesLeft: game.strikesLeft() };
       }
 
-      // 'none': a strike, unless this exact (normalized) guess already cost one
-      if (state.guesses.some((g) => g.kind === 'none' && keyOf(g.input) === k)) {
-        return { match, message: 'already-tried', repeat: true, strikes: state.strikes, strikesLeft: game.strikesLeft() };
-      }
-      state.strikes += 1;
       state.guesses.push({ input: raw, kind: 'none' });
-      if (state.strikes >= MAX_STRIKES) {
-        const round = endRound(prompt, { input: raw, answer: null, tierId: 'miss', points: 0, ms: elapsedMs, endedBy: 'strikes' });
-        return { match, round, message: 'strike-out', strikes: state.strikes, strikesLeft: 0 };
+      if (outOfGuesses) {
+        return { match, round: endIfOut(), message: 'strike-out', strikes: state.strikes, strikesLeft: 0 };
       }
       return { match, message: 'not-found', strikes: state.strikes, strikesLeft: game.strikesLeft() };
+    },
+
+    /** The pending suggestion's answer name, or null. */
+    pendingSuggestion() {
+      return state.pending ? state.pending.answer.name : null;
+    },
+
+    /** Accept the pending "Did you mean …?" suggestion (Enter / Yes). Returns a submit-style result. */
+    confirm(elapsedMs = state.elapsedMs) {
+      if (state.status !== 'playing' || !state.pending) return null;
+      const { input, answer } = state.pending;
+      const prompt = prompts[state.roundIndex];
+      const tier = tierForAnswer(answer.name, prompt);
+      state.pending = null;
+      state.guesses.push({ input, kind: 'accept' });
+      const round = endRound(prompt, {
+        input, answer: { ...answer }, tierId: tier.id, points: tier.points,
+        ms: elapsedMs, endedBy: 'accept', corrected: true,
+      });
+      return { match: { kind: 'accept', answer: { ...answer }, corrected: true, via: 'confirm' }, round,
+        message: 'confirmed', strikes: state.strikes, strikesLeft: game.strikesLeft() };
     },
 
     /** Round timer ran out. Returns the RoundResult, or null if not playing. */

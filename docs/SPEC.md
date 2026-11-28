@@ -37,7 +37,11 @@ for genre research.
     (`tepid` / `warm` / `hot`) — never letters, length or the answer. Typing one word of a
     multi-word answer says "be more specific". This is the "correction without giving the
     answer" system. (An earlier masked-letter hint was removed as too revealing.)
-  - **not on list** → "Not on our list" shake; costs 1 strike. **3 strikes** → round ends, 0 pts.
+  - **not on list** → "Not on our list" shake. **3 guesses per prompt**: every guess that isn't
+    accepted (near misses included) uses one; identical re-submits are free; 3 used → round ends, 0 pts.
+  - **did you mean** → a clear spelling slip (one candidate, ≤ ~30% of its letters off, same first
+    letter, not a prefix/partial) offers "Did you mean X?"; Enter on the same text (or confirm())
+    accepts it. Costs no guess.
   - Empty input is ignored.
 - **Time out** → 0 points, tier `miss`.
 - **Pass** button → ends round with 0 points.
@@ -66,7 +70,7 @@ the prompt (1–100). Tier is derived from `pop`, with two special tiers:
 | `decoy` | Decoy | listed in the prompt's `decoys` (the "famous obscure" answer everyone reaches for) | 5 | 🟫 |
 | `miss` | Miss | no valid answer | 0 | ⬛ |
 
-Max daily score 700. Precedence: gem > decoy > pop.
+Max daily score 700. Precedence: gem > decoy > pop. A decoy only applies when its pop < 25.
 
 ## Data format (database agent)
 

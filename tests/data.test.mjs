@@ -2,6 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PROMPTS, CATEGORIES } from '../data/prompts.js';
+import { isTopHeavy } from '../tools/calibrate-pop.mjs';
 
 function normalize(str) {
   let s = String(str)
@@ -34,8 +35,22 @@ test('exports PROMPTS and CATEGORIES arrays', () => {
   assert.equal(new Set(CATEGORIES).size, CATEGORIES.length, 'categories unique');
 });
 
-test('at least 160 prompts', () => {
-  assert.ok(PROMPTS.length >= 160, `only ${PROMPTS.length} prompts`);
+test('at least 500 prompts', () => {
+  assert.ok(PROMPTS.length >= 500, `only ${PROMPTS.length} prompts`);
+});
+
+test('no exact-duplicate prompt text', () => {
+  const seen = new Map();
+  for (const p of PROMPTS) {
+    const k = p.prompt.toLowerCase().trim();
+    assert.ok(!seen.has(k), `${p.id} duplicates ${seen.get(k)}: "${p.prompt}"`);
+    seen.set(k, p.id);
+  }
+});
+
+test('popularity is a realistic pyramid, not top-heavy or flat (see tools/calibrate-pop.mjs)', () => {
+  const bad = PROMPTS.filter((p) => isTopHeavy(p.answers)).map((p) => p.id);
+  assert.deepEqual(bad, [], `top-heavy pop: run "node tools/calibrate-pop.mjs" — ${bad.join(', ')}`);
 });
 
 test('prompt ids are unique and kebab-case', () => {
