@@ -15,7 +15,7 @@ const SETTINGS_DEFAULTS = { sound: true, haptics: true, theme: 'auto', reducedMo
 const TIERS = scoring.TIERS;
 const tierMap = new Map(TIERS.map((t) => [t.id, t]));
 // Positive tiers from the crowd outwards (decoy and miss sit outside the ladder).
-const ladder = TIERS.filter((t) => t.id !== 'decoy' && t.id !== 'miss').sort((a, b) => a.points - b.points);
+const ladder = TIERS.filter((t) => !['decoy', 'miss', 'bust'].includes(t.id)).sort((a, b) => a.points - b.points);
 
 const ctx = {
   PROMPTS,

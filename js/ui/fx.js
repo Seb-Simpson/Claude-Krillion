@@ -214,3 +214,29 @@ export const HAPTIC = {
   rare: [24, 40, 30], obscure: [26, 34, 34, 34, 44], outlier: [30, 30, 30, 30, 40, 30, 80],
   reject: [28, 50, 28],
 };
+
+/** The banked points crack in two and fall away (Push Your Luck bust). */
+export function shatter(x, y, text, color) {
+  const halves = [0, 1].map((i) => {
+    const el = document.createElement('span');
+    el.className = 'fx-points fx-shard num';
+    el.textContent = text;
+    el.style.cssText = `left:${x}px;top:${y}px;color:${color};font-size:46px;clip-path:${i ? 'polygon(52% 0, 100% 0, 100% 100%, 40% 100%)' : 'polygon(0 0, 52% 0, 40% 100%, 0 100%)'};`;
+    document.body.appendChild(el);
+    return el;
+  });
+  if (reducedMotion()) {
+    halves.forEach((el) => el.animate([{ opacity: 1, transform: 'translate(-50%,-50%)' }, { opacity: 0, transform: 'translate(-50%,-50%)' }], { duration: 700, fill: 'forwards' }).onfinish = () => el.remove());
+    return;
+  }
+  const calm = calmMotion();
+  halves.forEach((el, i) => {
+    const dir = i ? 1 : -1;
+    el.animate([
+      { opacity: 0, transform: 'translate(-50%,-50%) scale(1.25)' },
+      { opacity: 1, transform: 'translate(-50%,-50%) scale(1)', offset: 0.18 },
+      { opacity: 1, transform: 'translate(-50%,-50%) scale(1)', offset: 0.34 },
+      { opacity: 0, transform: calm ? `translate(calc(-50% + ${dir * 14}px), -40%)` : `translate(calc(-50% + ${dir * 46}px), 10%) rotate(${dir * 24}deg)` },
+    ], { duration: 1150, easing: 'cubic-bezier(.5,0,.75,.4)', fill: 'forwards' }).onfinish = () => el.remove();
+  });
+}
