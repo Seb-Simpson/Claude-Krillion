@@ -15,14 +15,29 @@ export function html(str) {
   return t.content.childElementCount === 1 ? t.content.firstElementChild : t.content;
 }
 
-let reducedSetting = false;
-export function setReducedMotion(on) {
-  reducedSetting = !!on;
-  document.documentElement.classList.toggle('reduce-motion', reducedMotion());
+/*
+ * Motion levels (Settings → Motion):
+ *   'full' — everything.
+ *   'calm' — keeps travel, count-ups, floods, pops, banners and a few sparkles;
+ *            drops screen shake, parallax, camera zoom and big particle bursts.
+ *            Default when the OS asks for reduced motion.
+ *   'off'  — things jump into place (explicit user choice only).
+ */
+export const MOTION_LEVELS = ['full', 'calm', 'off'];
+export function defaultMotion() {
+  try { return matchMedia('(prefers-reduced-motion: reduce)').matches ? 'calm' : 'full'; } catch { return 'full'; }
 }
-export function reducedMotion() {
-  return reducedSetting || matchMedia('(prefers-reduced-motion: reduce)').matches;
+let motion = defaultMotion();
+export function setMotion(level) {
+  motion = MOTION_LEVELS.includes(level) ? level : defaultMotion();
+  const cl = document.documentElement.classList;
+  for (const l of MOTION_LEVELS) cl.toggle(`motion-${l}`, l === motion);
 }
+export function motionLevel() { return motion; }
+/** True only when motion is Off: animations jump to their end state. */
+export function reducedMotion() { return motion === 'off'; }
+/** True for Calm and Off: no shake, parallax, zoom or big bursts. */
+export function calmMotion() { return motion !== 'full'; }
 
 /** Deterministic PRNG (mulberry32) seeded from a string or number. */
 export function rng(seed) {

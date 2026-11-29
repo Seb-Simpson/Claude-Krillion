@@ -6,6 +6,8 @@ import { mulberry32, hashString, seededShuffle } from './daily.js';
 
 export const MAX_STRIKES = 3;
 export const DEFAULT_ROUND_MS = 25000;
+/** Push Your Luck is only offered with at least this much of the round clock left. */
+export const PUSH_MIN_MS = 5000;
 const SCHEMA = 1;
 
 const rowOf = (a) => (Array.isArray(a)
@@ -19,6 +21,7 @@ function freshRoundState(state) {
   state.guesses = [];
   state.elapsedMs = 0;
   state.pending = null; // a "Did you mean …?" suggestion awaiting confirmation
+  state.push = null;    // { banked: RoundResult } while going further
 }
 
 /** Letters/digits only, for measuring how big a typo is relative to the answer. */
@@ -80,7 +83,9 @@ function makeGame(state, prompts) {
      *  { match, message, round?, heat?, nearCount?, strikes, strikesLeft, ignored? }
      * heat (near misses only): 'hot' | 'warm' | 'tepid' — how close, never which letters.
      * message: 'accepted' | 'corrected' | 'close' | 'closer' | 'partial' | 'not-found' |
-     *          'suggest' | 'confirmed' | 'already-tried' | 'strike-out' | 'empty' | 'ignored'
+     *          'suggest' | 'confirmed' | 'already-tried' | 'strike-out' | 'empty' | 'ignored' |
+     *          push only: 'push-won' | 'push-safe' | 'push-bust' | 'already-banked'
+     * After an accept, `canPush` says whether Push Your Luck (goFurther()) is available.
      * 'suggest' carries `suggestion` (answer name); submitting the same text again, or confirm(), accepts it.
      */
     submit(input, elapsedMs = 0) {
@@ -100,13 +105,12 @@ function makeGame(state, prompts) {
       const match = matchAnswer(raw, buildIndex(prompt));
 
       if (match.kind === 'accept') {
-        const tier = tierForAnswer(match.answer.name, prompt);
-        const round = endRound(prompt, {
-          input: raw, answer: { ...match.answer }, tierId: tier.id, points: tier.points,
-          ms: elapsedMs, endedBy: 'accept', corrected: match.corrected,
-        });
+        if (state.push && keyOf(match.answer.name) === keyOf(state.push.banked.answer.name)) {
+          return { match, message: 'already-banked', ignored: true, strikes: state.strikes, strikesLeft: game.strikesLeft() };
+        }
         state.guesses.push({ input: raw, kind: 'accept' });
-        return { match, round, message: match.via === 'typo' ? 'corrected' : 'accepted', strikes: state.strikes, strikesLeft: game.strikesLeft() };
+        return acceptAnswer(prompt, raw, match.answer, match.corrected, elapsedMs, match,
+          match.via === 'typo' ? 'corrected' : 'accepted');
       }
 
       // Every guess that isn't accepted uses one of MAX_STRIKES (3) guesses — near misses included.
@@ -121,6 +125,14 @@ function makeGame(state, prompts) {
         state.pending = { key: k, input: raw, answer: suggestion };
         return { match: { kind: 'near', reason: match.reason, heat: heatFor(match), suggestion: suggestion.name },
           heat: heatFor(match), suggestion: suggestion.name, message: 'suggest', strikes: state.strikes, strikesLeft: game.strikesLeft() };
+      }
+
+      // Going further is a single shot: any guess that isn't accepted is a bust.
+      if (state.push) {
+        state.guesses.push({ input: raw, kind: match.kind });
+        const round = bust(elapsedMs, raw);
+        const m = match.kind === 'near' ? { kind: 'near', reason: match.reason, heat: heatFor(match) } : match;
+        return { match: m, round, message: 'push-bust', strikes: state.strikes, strikesLeft: game.strikesLeft() };
       }
 
       state.strikes += 1;
@@ -159,20 +171,79 @@ function makeGame(state, prompts) {
       if (state.status !== 'playing' || !state.pending) return null;
       const { input, answer } = state.pending;
       const prompt = prompts[state.roundIndex];
-      const tier = tierForAnswer(answer.name, prompt);
       state.pending = null;
+      const match = { kind: 'accept', answer: { ...answer }, corrected: true, via: 'confirm' };
+      if (state.push && keyOf(answer.name) === keyOf(state.push.banked.answer.name)) {
+        return { match, message: 'already-banked', ignored: true, strikes: state.strikes, strikesLeft: game.strikesLeft() };
+      }
       state.guesses.push({ input, kind: 'accept' });
-      const round = endRound(prompt, {
-        input, answer: { ...answer }, tierId: tier.id, points: tier.points,
-        ms: elapsedMs, endedBy: 'accept', corrected: true,
-      });
-      return { match: { kind: 'accept', answer: { ...answer }, corrected: true, via: 'confirm' }, round,
-        message: 'confirmed', strikes: state.strikes, strikesLeft: game.strikesLeft() };
+      return acceptAnswer(prompt, input, answer, true, elapsedMs, match, 'confirmed');
+    },
+
+    /**
+     * Push Your Luck: true right after an accepted answer that isn't already the top tier,
+     * when at least PUSH_MIN_MS of the round clock remains (always, in Relaxed mode).
+     */
+    canPush() {
+      if (state.status !== 'round-over' || state.push) return false;
+      const r = state.rounds[state.roundIndex];
+      if (!r || r.endedBy !== 'accept' || r.push || r.tierId === 'outlier') return false;
+      if (!Number.isFinite(state.roundMs)) return true;
+      return state.roundMs - (r.ms || 0) >= PUSH_MIN_MS;
+    },
+
+    /** Milliseconds left on the round clock for a push (Infinity in Relaxed mode). */
+    pushMsLeft() {
+      const r = state.rounds[state.roundIndex];
+      if (!Number.isFinite(state.roundMs)) return Infinity;
+      return Math.max(0, state.roundMs - ((r && r.ms) || 0));
+    },
+
+    /**
+     * Go further: re-open the round for ONE more answer. Rarer → you get the rarer tier;
+     * valid but not rarer → you keep what you banked; anything else (or time out) → bust, 0.
+     * Returns { banked, msLeft } or null if a push isn't available.
+     */
+    goFurther() {
+      if (!game.canPush()) return null;
+      const banked = { ...state.rounds[state.roundIndex] };
+      state.push = { banked };
+      state.pending = null;
+      state.status = 'playing';
+      state.elapsedMs = banked.ms || 0;
+      return { banked, msLeft: game.pushMsLeft() };
+    },
+
+    /** True while a push is in progress. */
+    isPushing() {
+      return !!state.push;
+    },
+
+    /**
+     * Every valid answer for prompt i, most popular first — for the post-round Answer Map.
+     * { total, yours, answers:[{name, pop, tierId, points, isGem, isDecoy, isYours}] }
+     */
+    answerMap(promptIdx = state.roundIndex) {
+      const prompt = prompts[promptIdx];
+      if (!prompt) return null;
+      const round = state.rounds[promptIdx] || null;
+      const yoursKey = round && round.answer ? keyOf(round.answer.name) : null;
+      const bankedKey = round && round.bankedFrom ? keyOf(round.bankedFrom.name) : null;
+      const gemKey = prompt.gem ? keyOf(prompt.gem) : null;
+      const decoyKeys = new Set((prompt.decoys || []).map(keyOf));
+      const answers = (prompt.answers || []).map(rowOf).map((r, i) => {
+        const k = keyOf(r.name);
+        const t = tierForAnswer(r.name, prompt);
+        return { name: r.name, pop: r.pop, tierId: t.id, points: t.points, isGem: k === gemKey,
+          isDecoy: decoyKeys.has(k) && t.id === 'decoy', isYours: k === yoursKey || k === bankedKey, i };
+      }).sort((a, b) => b.pop - a.pop || a.i - b.i).map(({ i, ...a }) => a);
+      return { total: answers.length, yours: round && round.answer ? round.answer.name : null, answers };
     },
 
     /** Round timer ran out. Returns the RoundResult, or null if not playing. */
     timeout() {
       if (state.status !== 'playing') return null;
+      if (state.push) return bust(Number.isFinite(state.roundMs) ? state.roundMs : state.elapsedMs, '');
       const ms = Number.isFinite(state.roundMs) ? state.roundMs : state.elapsedMs;
       return endRound(prompts[state.roundIndex], { input: '', answer: null, tierId: 'miss', points: 0, ms, endedBy: 'timeout' });
     },
@@ -180,6 +251,7 @@ function makeGame(state, prompts) {
     /** Give up on this round (0 points). */
     pass(elapsedMs = state.elapsedMs) {
       if (state.status !== 'playing') return null;
+      if (state.push) return bust(elapsedMs, '');
       return endRound(prompts[state.roundIndex], { input: '', answer: null, tierId: 'miss', points: 0, ms: elapsedMs, endedBy: 'pass' });
     },
 
@@ -243,6 +315,36 @@ function makeGame(state, prompts) {
     },
   };
 
+  /** Score an accepted answer — normally, or as the outcome of a push. */
+  function acceptAnswer(prompt, input, answer, corrected, elapsedMs, match, message) {
+    const tier = tierForAnswer(answer.name, prompt);
+    const fresh = { input, answer: { ...answer }, tierId: tier.id, points: tier.points, ms: elapsedMs, endedBy: 'accept', corrected };
+    if (!state.push) {
+      const round = endRound(prompt, fresh);
+      return { match, round, message, canPush: game.canPush(), strikes: state.strikes, strikesLeft: game.strikesLeft() };
+    }
+    const { banked } = state.push;
+    const from = { name: banked.answer.name, tierId: banked.tierId, points: banked.points };
+    state.push = null;
+    if (tier.points > banked.points) {
+      const round = endRound(prompt, { ...fresh, push: 'won', bankedFrom: from });
+      return { match, round, message: 'push-won', strikes: state.strikes, strikesLeft: game.strikesLeft() };
+    }
+    const round = endRound(prompt, { ...banked, ms: elapsedMs, push: 'safe', pushInput: input, pushAnswer: answer.name });
+    return { match, round, message: 'push-safe', strikes: state.strikes, strikesLeft: game.strikesLeft() };
+  }
+
+  /** A push that failed: the banked points are lost. */
+  function bust(elapsedMs, input) {
+    const { banked } = state.push;
+    state.push = null;
+    state.pending = null;
+    return endRound(prompts[state.roundIndex], {
+      ...banked, input: banked.input, tierId: 'bust', points: 0, ms: elapsedMs, endedBy: 'bust', push: 'bust',
+      bankedFrom: { name: banked.answer.name, tierId: banked.tierId, points: banked.points }, pushInput: input,
+    });
+  }
+
   function endRound(prompt, r) {
     const round = {
       promptId: prompt.id,
@@ -255,6 +357,7 @@ function makeGame(state, prompts) {
       endedBy: r.endedBy,
     };
     if (r.corrected !== undefined) round.corrected = r.corrected;
+    for (const k of ['push', 'bankedFrom', 'pushInput', 'pushAnswer']) if (r[k] !== undefined) round[k] = r[k];
     state.rounds[state.roundIndex] = round;
     state.status = 'round-over';
     return round;
@@ -281,6 +384,8 @@ export function createGame({ mode = 'daily', day = null, prompts = [], roundMs =
     strikes: 0,
     guesses: [],
     elapsedMs: 0,
+    pending: null,
+    push: null,
   };
   return makeGame(state, prompts);
 }
@@ -307,6 +412,8 @@ export function gameFromJSON(obj, PROMPTS) {
     strikes: Number(obj.strikes) || 0,
     guesses: Array.isArray(obj.guesses) ? obj.guesses.map((g) => ({ ...g })) : [],
     elapsedMs: Number(obj.elapsedMs) || 0,
+    pending: null,
+    push: obj.push && obj.push.banked ? { banked: { ...obj.push.banked } } : null,
   };
   return makeGame(state, prompts);
 }

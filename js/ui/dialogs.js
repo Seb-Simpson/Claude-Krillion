@@ -88,6 +88,7 @@ export function howToPlay(ctx) {
       <li><span class="lad-dot" style="background:var(--t-decoy)"></span><span><b>${esc(decoy?.label || 'Decoy')} (${decoy?.points ?? 5} pts).</b> Some prompts hide the famous "obscure" answer that everyone reaches for when trying to be clever. It scores almost nothing.</span></li>
       <li><span class="strike-demo" aria-hidden="true"><i></i><i></i><i></i></span><span><b>Three guesses per prompt.</b> Every answer we don't accept uses one, close calls included. Run out and the round ends with ${miss?.points ?? 0} points. Typing the same thing twice is free.</span></li>
       <li><span class="heat heat-demo is-on" data-level="2" data-heat="warm" aria-hidden="true"><span class="heat-track"><i></i><i></i><i></i></span></span><span><b>Feel the heat.</b> Misspell a real answer and a heat gauge tells you how close you are, from lukewarm to scorching. It never shows letters. Close on spelling? We'll ask if you meant it. Press Enter to confirm.</span></li>
+      <li><span class="push-demo" aria-hidden="true">\u23eb</span><span><b>Push your luck.</b> After a good answer you can bank it, or go further for one shot at something rarer. Rarer wins the bigger score, a valid but not rarer answer keeps what you banked, and anything else is a bust: the banked points are gone.</span></li>
       <li><span class="drift-demo" aria-hidden="true"><i></i><i></i><i></i><b></b></span><span><b>The Drift.</b> Every point carries your dot further from the crowd, past milestones from Past the Queue to Lone Star. How far out can you get?</span></li>
       <li><span class="timer-demo" aria-hidden="true">25</span><span><b>25 seconds a prompt.</b> Turn on Relaxed mode in Settings to play without the clock. Your streak counts either way.</span></li>
     </ul>
@@ -127,7 +128,7 @@ export function statsPanel(ctx, { highlight } = {}) {
 }
 
 function tierBar(ctx, tiers = {}) {
-  const order = [...ctx.ladder.map((t) => t.id), 'decoy', 'miss'];
+  const order = [...ctx.ladder.map((t) => t.id), 'decoy', 'bust', 'miss'];
   const total = order.reduce((n, id) => n + (Number(tiers?.[id]) || 0), 0);
   if (!total) return '';
   const segs = order.filter((id) => tiers[id]).map((id) => {
@@ -201,16 +202,25 @@ export function settingsDialog(ctx, onChange) {
             <label><input type="radio" name="theme" value="${t}" ${theme === t ? 'checked' : ''}><span>${t === 'auto' ? 'System' : t[0].toUpperCase() + t.slice(1)}</span></label>`).join('')}
         </div>
       </fieldset>
+      <fieldset class="setting setting-theme">
+        <legend class="setting-label">Motion</legend>
+        <div class="seg" role="radiogroup">
+          ${[['full', 'Full'], ['calm', 'Calm'], ['off', 'Off']].map(([v, l]) => `
+            <label><input type="radio" name="motion" value="${v}" ${s.motion === v ? 'checked' : ''}><span>${l}</span></label>`).join('')}
+        </div>
+        <p class="setting-hint seg-hint">Calm keeps the rewards but drops shake, parallax and big bursts. Off makes everything jump into place.</p>
+      </fieldset>
       ${sw('sound', 'Sound', 'Clicks, ticks and tier chimes')}
       ${sw('haptics', 'Vibration', 'On phones that support it')}
       ${sw('relaxed', 'Relaxed mode', 'No timer. Streaks still count.')}
-      ${sw('reducedMotion', 'Reduce motion', 'Calmer animations')}
+
     </form>
     <p class="muted small settings-foot">Your progress is saved in this browser only.</p>`;
   const dlg = openDialog('dlg-settings', 'Settings', body);
   dlg.addEventListener('change', (e) => {
     const t = e.target;
     if (t.name === 'theme') onChange({ theme: t.value });
+    else if (t.name === 'motion') onChange({ motion: t.value });
     else if (t.dataset.key) onChange({ [t.dataset.key]: t.checked });
   });
   return dlg;

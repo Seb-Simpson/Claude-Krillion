@@ -1,10 +1,11 @@
 // Screens + game controller. All engine/data/sound access goes through `ctx`
 // (assembled in js/main.js from the real modules).
-import { $, $$, esc, html, sleep, fmtDate, fmtCountdown, countUp, flash, toast, pct, reducedMotion, setReducedMotion } from './util.js';
+import { $, $$, esc, html, sleep, fmtDate, fmtCountdown, countUp, flash, toast, pct, reducedMotion, calmMotion, setMotion } from './util.js';
 import { heroField, revealField, constellation, setTierRing } from './dots.js';
 import { ICON, openDialog, closeAll, howToPlay, statsDialog, statsPanel, settingsDialog, tierChip } from './dialogs.js';
 import * as fx from './fx.js';
 import { createDrift, setTint } from './drift.js';
+import { openAnswerMap, buildAnswerMap } from './answermap.js';
 
 const ROUND_MS = 25000;
 const READ_IN_MS = 1200;
@@ -104,7 +105,7 @@ function haptic(pattern) {
 
 function applySettings(s) {
   applyTheme(s.theme);
-  setReducedMotion(s.reducedMotion);
+  setMotion(s.motion);
   try { ctx.sound.setMuted(!s.sound); } catch { /* ignore */ }
   document.documentElement.classList.toggle('relaxed', !!s.relaxed);
 }
@@ -158,6 +159,8 @@ function mount(node, { focus } = {}) {
   stopClock();
   clearInterval(countdownTimer);
   drift?.destroy(); drift = null;
+  revealScene?.destroy(); revealScene = null; moment = null;
+  decision?.cancel();
   screen.replaceChildren(node);
   scrollTo(0, 0);
   screen.onclick = onScreenClick;
@@ -178,9 +181,13 @@ function onScreenClick(e) {
     daily: () => startDaily(),
     practice: () => startPractice(),
     archive: () => renderArchive(),
-    'archive-day': () => startArchive(Number(b.dataset.day)),
+    'archive-day': () => openDayDialog(Number(b.dataset.day)),
     pass: () => onPass(),
     confirm: () => onConfirm(),
+    map: () => openRoundMap(session?.revealIdx ?? session?.game?.state.roundIndex ?? 0),
+    'round-map': () => openRoundMap(Number(b.dataset.i)),
+    'day-map': () => openDayMap(Number(b.dataset.day), Number(b.dataset.i)),
+    'archive-play': () => startArchive(Number(b.dataset.day)),
     next: () => onNext(),
     share: () => onShare(),
     again: () => startPractice(),
@@ -355,16 +362,10 @@ function progressDots() {
   return `<ol class="progress" aria-label="Progress">${items.join('')}</ol>`;
 }
 
-/** Persistent Drift track on game + reveal screens (band on phones, rail on wide desktops). */
+/** Compact Drift band under the top bar during a round (full width on every size). */
 function mountDrift(node) {
-  const rail = matchMedia('(min-width: 1100px)').matches;
-  drift = createDrift({
-    orient: rail ? 'v' : 'h', size: 'band', seed: `drift-${session.mode}-${session.day ?? session.set}`,
-    onMilestone: () => { sfx('streak', { count: 0 }); haptic(20); },
-  });
-  const host = $('.drift-host', node);
-  host.classList.toggle('is-rail', rail);
-  host.appendChild(drift.el);
+  drift = createDrift({ size: 'band', seed: `drift-${session.mode}-${session.day ?? session.set}` });
+  $('.drift-host', node).appendChild(drift.el);
   const score = session.game.totalScore();
   drift.set(score);
   setTint(score, { instant: true });
@@ -428,7 +429,7 @@ function renderRound({ revealOnly = false } = {}) {
     </section>`);
   mount(node, { focus: '#answer' });
   mountDrift(node);
-  if (revealOnly) { showReveal(st.rounds[st.roundIndex], { instant: false }); return; }
+  if (revealOnly) { showReveal(st.rounds[st.roundIndex], { resumed: true }); return; }
 
   const input = $('#answer', node);
   const form = $('.answer-form', node);
@@ -451,7 +452,7 @@ function renderRound({ revealOnly = false } = {}) {
 }
 
 /* ---------------- clock ---------------- */
-function startClock(relaxed, offset = 0) {
+function startClock(relaxed, offset = 0, { readIn: withReadIn = true } = {}) {
   stopClock();
   const ring = $('.timer', screen);
   const bar = $('.timer-bar', screen);
@@ -459,9 +460,9 @@ function startClock(relaxed, offset = 0) {
   const sr = $('.timer-sr', screen);
   const c = { live: false, t0: 0, raf: 0, readTimer: 0, lastSec: null, relaxed };
   clock = c;
-  const readIn = reducedMotion() ? 600 : READ_IN_MS;
+  const readIn = !withReadIn ? 0 : reducedMotion() ? 600 : READ_IN_MS;
   // read-in: ring fills up
-  if (ring && !reducedMotion()) {
+  if (ring && !reducedMotion() && withReadIn) {
     ring.classList.add('is-reading');
     bar.style.transition = `stroke-dashoffset ${readIn}ms cubic-bezier(.3,.7,.2,1)`;
     bar.style.strokeDashoffset = '100';
@@ -577,10 +578,14 @@ function onSubmit() {
     return;
   }
   hideSuggestion();
-  if (m.kind === 'accept' && res.round) {
-    acceptFx(input, value, res.round);
-    return endRound(res.round, { delay: reducedMotion() ? 350 : 900, keepDock: true });
+  if (res.message === 'already-banked') {
+    setFeedback('That\u2019s the answer you banked \u2014 name something rarer', 'near');
+    flash(input, 'nudge');
+    input.select();
+    return;
   }
+  if (res.message === 'push-bust' && res.round) return resolvePush(input, value, res);
+  if (m.kind === 'accept' && res.round) return resolveAccept(input, value, res);
   if (res.message === 'already-tried') {
     setFeedback('Already tried \u2014 that one\u2019s free.', 'near');
     flash(input, 'nudge');
@@ -674,8 +679,175 @@ function onConfirm() {
   try { res = session.game.confirm(elapsedMs()); } catch (err) { console.error(err); return; }
   if (!res?.round) return;
   hideSuggestion();
-  acceptFx(input, input.value.trim(), res.round);
-  endRound(res.round, { delay: reducedMotion() ? 350 : 900, keepDock: true });
+  resolveAccept(input, input.value.trim(), res);
+}
+
+/* =================================================================== */
+/* Push Your Luck                                                       */
+/* =================================================================== */
+let decision = null; // the open Bank / Go further choice
+
+function resolveAccept(input, value, res) {
+  const round = res.round;
+  if (res.message === 'push-won' || res.message === 'push-safe') return resolvePush(input, value, res);
+  acceptFx(input, value, round);
+  if (res.canPush && session.game.canPush?.()) return offerPush(round);
+  return endRound(round, { delay: reducedMotion() ? 250 : 560, keepDock: true });
+}
+
+function resolvePush(input, value, res) {
+  const round = res.round;
+  leavePushMode();
+  if (res.message === 'push-won') {
+    acceptFx(input, value, round, { pushWon: true });
+    return endRound(round, { delay: reducedMotion() ? 300 : 820, keepDock: true });
+  }
+  if (res.message === 'push-safe') {
+    sfx('near');
+    haptic([15, 30, 15]);
+    fx.press($('.answer-form', screen));
+    fx.ghostWord(input, value);
+    input.value = '';
+    const c = fx.center($('.answer-form', screen));
+    fx.floatText(c.x, c.r.top - 4, `Safe \u2014 +${round.points} kept`, fx.cssVar('--ink-2'), { size: 26 });
+    setFeedback(`Safe \u2014 not rarer, you keep +${round.points}`, 'near');
+    return endRound(round, { delay: reducedMotion() ? 400 : 1200, keepDock: true });
+  }
+  // bust: the banked points shatter
+  const lost = round.bankedFrom?.points ?? 0;
+  sfx('reject'); setTimeout(() => sfx('timeout'), 120);
+  haptic([40, 60, 80]);
+  const form = $('.answer-form', screen);
+  fx.shake(form, { amp: 11, ms: 480 });
+  fx.vignette(fx.cssVar('--t-bust', '#d9463b'));
+  const c = fx.center(form);
+  fx.shatter(c.x, c.r.top - 8, `+${lost}`, fx.cssVar('--t-bust', '#d9463b'));
+  fx.burst(c.x, c.r.top, { colors: [fx.cssVar('--t-bust', '#d9463b'), fx.cssVar('--ink-3')], count: 26, speed: 4, gravity: 0.32, life: 900, size: 3 });
+  input.value = '';
+  setFeedback(`Bust \u2014 the +${lost} is gone`, 'reject');
+  return endRound(round, { delay: reducedMotion() ? 500 : 1300, keepDock: true });
+}
+
+/** The Bank vs Go further decision, with a draining clock and a heartbeat. */
+function offerPush(round) {
+  const t0 = clock?.t0 ?? performance.now();
+  const relaxed = !!clock?.relaxed;
+  stopClock();
+  saveProgress();
+  const input = $('#answer', screen);
+  if (input) input.readOnly = true;
+  $$('.dock button', screen).forEach((b) => { b.disabled = true; });
+  const tier = ctx.tier(round.tierId) || { label: round.tierId };
+  const name = asAnswer(round.answer)?.name || '';
+  const play = $('.play', screen);
+  const panel = html(`
+    <div class="push-panel" role="group" aria-labelledby="pp-title">
+      <p class="pp-k" id="pp-title">You banked</p>
+      <p class="pp-bank"><span class="pp-name">${esc(name)}</span>${tierChip(tier)}<span class="pp-pts num">+${round.points}</span></p>
+      <p class="pp-q">Push your luck? One shot at something rarer. Miss, and the +${round.points} is gone.</p>
+      <div class="pp-meter" aria-hidden="true"><i></i></div>
+      <p class="pp-time" aria-live="off">${relaxed ? 'Relaxed mode: no clock' : '<span class="num pp-secs">\u2013</span>s left on the clock'}</p>
+      <div class="pp-actions">
+        <button class="btn btn-primary btn-lg pp-bank-btn" data-pp="bank" data-silent>Bank +${round.points}<kbd class="kbd">Enter</kbd></button>
+        <button class="btn btn-lg btn-push" data-pp="push" data-silent>\u23eb Go further<kbd class="kbd">Space</kbd></button>
+      </div>
+    </div>`);
+  play.appendChild(panel);
+  play.classList.add('is-deciding');
+  sfx('reveal');
+  const meter = $('.pp-meter i', panel);
+  const secsEl = $('.pp-secs', panel);
+  const ring = $('.timer', screen), bar = $('.timer-bar', screen), num = $('.timer-num', screen);
+  const DECIDE_MS = 4200;
+  const d0 = performance.now();
+  let lastBeat = 0, raf = 0, done = false;
+
+  const close = () => {
+    done = true;
+    cancelAnimationFrame(raf);
+    removeEventListener('keydown', onKey, true);
+    play.classList.remove('is-deciding');
+    panel.animate([{ opacity: 1 }, { opacity: 0, transform: 'translateY(10px)' }], { duration: 180, fill: 'forwards' }).onfinish = () => panel.remove();
+    decision = null;
+  };
+  const bank = (auto = false) => {
+    if (done) return;
+    close();
+    sfx('submit');
+    if (auto) toast(`Auto-banked +${round.points}`);
+    endRound(round, { delay: 120, keepDock: true });
+  };
+  const goFurther = () => {
+    if (done) return;
+    const res = session.game.goFurther?.();
+    if (!res) return bank();
+    close();
+    enterPushMode(round, t0, relaxed);
+  };
+  const onKey = (e) => {
+    if (document.querySelector('dialog[open]')) return;
+    if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); bank(); }
+    else if (e.key === ' ' || e.key === 'ArrowRight' || e.code === 'Space') { e.preventDefault(); e.stopPropagation(); goFurther(); }
+  };
+  addEventListener('keydown', onKey, true);
+  panel.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-pp]');
+    if (!b) return;
+    sfx('click');
+    if (b.dataset.pp === 'bank') bank(); else goFurther();
+  });
+  const loop = (now) => {
+    if (done) return;
+    const p = Math.min(1, (now - d0) / DECIDE_MS);
+    meter.style.transform = `scaleX(${1 - p})`;
+    if (now - lastBeat > 820) { lastBeat = now; sfx('tick'); if (!calmMotion()) panel.animate([{ transform: 'scale(1)' }, { transform: 'scale(1.015)', offset: 0.15 }, { transform: 'scale(1)' }], { duration: 420, easing: 'ease-out' }); }
+    let remain = Infinity;
+    if (!relaxed) {
+      remain = Math.max(0, ROUND_MS - (now - t0));
+      if (secsEl) secsEl.textContent = String(Math.ceil(remain / 1000));
+      if (bar) bar.style.strokeDashoffset = String(100 - (remain / ROUND_MS) * 100);
+      if (num) num.textContent = String(Math.ceil(remain / 1000));
+      if (remain <= 5000) ring?.classList.add('is-urgent');
+    }
+    if (p >= 1 || remain <= 0) { bank(true); return; }
+    raf = requestAnimationFrame(loop);
+  };
+  raf = requestAnimationFrame(loop);
+  decision = { bank, goFurther, cancel: close };
+  setTimeout(() => $('.pp-bank-btn', panel)?.focus({ preventScroll: true }), 50);
+}
+
+/** One shot: the screen shifts (edge glow, single shot token, no Pass). */
+function enterPushMode(round, t0, relaxed) {
+  const play = $('.play', screen);
+  play.classList.add('is-pushing');
+  const tier = ctx.tier(round.tierId) || { label: round.tierId };
+  const name = asAnswer(round.answer)?.name || '';
+  const tokens = $('.tokens', screen);
+  if (tokens) {
+    tokens.innerHTML = '<span class="tokens-label">One shot</span><span class="tokens-row"><i class="shot"><b></b></i></span>';
+    tokens.setAttribute('aria-label', 'One shot');
+    tokens.classList.remove('is-last');
+  }
+  const pass = $('[data-act="pass"]', screen);
+  if (pass) pass.hidden = true;
+  $('.guesses', screen)?.replaceChildren();
+  const input = $('#answer', screen);
+  $$('.dock button', screen).forEach((b) => { b.disabled = false; });
+  if (input) {
+    input.readOnly = false; input.disabled = false; input.value = '';
+    input.placeholder = 'Something rarer\u2026';
+    input.focus();
+  }
+  setFeedback(`One shot \u2014 must be rarer than ${name} (${tier.label})`, 'last');
+  sfx('tickUrgent');
+  haptic([20, 30, 20]);
+  fx.vignette(fx.cssVar('--heat-warm', '#ea6a12'));
+  startClock(relaxed, performance.now() - t0, { readIn: false });
+}
+
+function leavePushMode() {
+  $('.play', screen)?.classList.remove('is-pushing');
 }
 
 function clearHeat() {
@@ -686,7 +858,7 @@ function clearHeat() {
 }
 
 /** The accept moment: squash, ghost word, hit-stop, colour flood, shockwave, sparks, +points. */
-function acceptFx(input, value, round) {
+function acceptFx(input, value, round, { pushWon = false } = {}) {
   const tierId = round.tierId;
   const rank = fx.rankOf(tierId);
   const form = $('.answer-form', screen);
@@ -700,8 +872,7 @@ function acceptFx(input, value, round) {
   const hitStop = reducedMotion() ? 0 : 80;
   setTimeout(() => {
     if (!form.isConnected) return;
-    sfx(`accept-${tierId}`);
-    haptic(fx.HAPTIC[tierId] ?? 15);
+    haptic(12);
     const { x, y, r } = fx.center(form);
     fx.flood(form, color, { scale: 0.8 + rank * 0.25 });
     fx.shockwave(x, y, { color, r0: r.height / 2, r1: 90 + rank * 55, width: 2 + rank, dur: 520 + rank * 90 });
@@ -715,7 +886,16 @@ function acceptFx(input, value, round) {
     });
     const ptsColor = tierId === 'crowd' ? fx.cssVar('--ink-2') : color;
     fx.floatText(x, r.top - 6, `+${round.points}`, ptsColor, { size: 36 + rank * 5 });
-    if (rank >= 4) fx.shake(screen.querySelector('.play'), { amp: rank === 5 ? 7 : 4, ms: 380, axis: 'xy' });
+    if (rank >= 4 || pushWon) fx.shake(screen.querySelector('.play'), { amp: rank === 5 || pushWon ? 7 : 4, ms: 380, axis: 'xy' });
+    if (pushWon) {
+      const gain = round.points - (round.bankedFrom?.points || 0);
+      fx.shockwave(x, y, { color: fx.tierColor('outlier'), r0: 20, r1: 260, width: 5, dur: 900, delay: 120 });
+      fx.burst(x, y, { colors: [color, fx.tierColor('outlier'), '#ffffff'], count: 70, speed: 9, spread: Math.PI * 2, life: 1200, size: 3.4, delay: 120 });
+      setTimeout(() => fx.floatText(x, r.top - 70, `\u23eb +${gain}`, fx.tierColor('outlier'), { size: 34 }), 260);
+      setTimeout(() => sfx('streak', { count: 7 }), 200);
+      haptic([30, 30, 30, 30, 60, 40, 90]);
+      setFeedback(`\u23eb Pushed from ${ctx.tier(round.bankedFrom?.tierId)?.label || ''} to ${ctx.tier(round.tierId)?.label || ''}: +${gain}`, 'near');
+    }
     // progress dot fills with the tier colour and pops
     const dot = $$('.pdot', screen)[session.game.state.roundIndex];
     if (dot) { dot.style.setProperty('--c', `var(--t-${tierId})`); dot.classList.add('is-done'); dot.classList.remove('is-current'); fx.pop(dot, { peak: 1.8 }); }
@@ -723,7 +903,7 @@ function acceptFx(input, value, round) {
     const total = session.game.totalScore();
     drift?.travelTo(total, tierId);
     setTint(total);
-    setFeedback('', '');
+    if (!pushWon) setFeedback('', '');
   }, hitStop);
 }
 
@@ -756,6 +936,13 @@ function onTimeout() {
     if (!reducedMotion()) ring.animate([{ transform: 'scale(1) rotate(0)' }, { transform: 'scale(1.22) rotate(-8deg)', offset: 0.2 }, { transform: 'scale(.9) rotate(4deg)', offset: 0.55 }, { transform: 'scale(1) rotate(0)' }], { duration: 460, easing: 'cubic-bezier(.3,.7,.3,1)' });
   }
   fx.vignette(fx.cssVar('--urgent', '#c2410c'));
+  if (round?.tierId === 'bust') {
+    leavePushMode();
+    const c = fx.center($('.answer-form', screen));
+    fx.shatter(c.x, c.r.top - 8, `+${round.bankedFrom?.points ?? 0}`, fx.cssVar('--t-bust', '#d9463b'));
+    setFeedback(`Time\u2019s up \u2014 bust, the +${round.bankedFrom?.points ?? 0} is gone`, 'reject');
+    return endRound(round, { delay: 1100 });
+  }
   setFeedback('Time’s up.', 'reject');
   endRound(round, { delay: 500 });
 }
@@ -781,7 +968,10 @@ function asAnswer(a) {
   return a;
 }
 
-function showReveal(round, { instant = false } = {}) {
+let moment = null;      // the Drift moment while it is playing (Enter skips it)
+let revealScene = null; // the reveal's scene, destroyed on the next mount
+
+function showReveal(round, { resumed = false } = {}) {
   const g = session.game;
   const st = g.state;
   const idx = st.rounds.indexOf(round) >= 0 ? st.rounds.indexOf(round) : st.roundIndex;
@@ -794,7 +984,17 @@ function showReveal(round, { instant = false } = {}) {
   const gem = asAnswer(rv.gem);
   const decoys = (rv.decoys || []).map(asAnswer).filter(Boolean);
   const answer = round.answer ? asAnswer(round.answer) : null;
+  const isBust = round.tierId === 'bust';
   const isLast = idx >= 6 || st.status === 'done';
+  session.revealIdx = idx;
+  const tl = (id) => ctx.tier(id)?.label || id;
+  const pushLine = round.push === 'won'
+    ? `<p class="rv-push rv-push-won">\u23eb Pushed from ${esc(tl(round.bankedFrom?.tierId))} to ${esc(tl(round.tierId))}: +${round.points - (round.bankedFrom?.points || 0)} <span class="rv-push-sub">You banked ${esc(round.bankedFrom?.name || '')} first.</span></p>`
+    : round.push === 'safe'
+      ? `<p class="rv-push rv-push-safe">Safe \u2014 ${esc(round.pushAnswer || 'your second answer')} wasn\u2019t rarer, so you keep +${round.points}.</p>`
+      : isBust
+        ? `<p class="rv-push rv-push-bust">\ud83d\udca5 Bust \u2014 you pushed your luck and lost +${round.bankedFrom?.points ?? 0}.</p>`
+        : '';
   const corrected = round.corrected && round.input && round.answer ? round.input : null;
   const mine = (a) => answer && a && a.name === answer.name;
   const list = (arr) => arr.map((a) => `<li class="${mine(a) ? 'is-mine' : ''}"><span>${esc(a.name)}</span><span class="pop num">${pct(a.pop)}</span></li>`).join('');
@@ -818,54 +1018,93 @@ function showReveal(round, { instant = false } = {}) {
         <span class="gem-pts num">${ctx.tier('outlier')?.points ?? 100}</span>
       </div>` : ''}
       ${decoys.length && !decoyHit ? `<p class="decoy-line"><span class="lad-dot" style="background:var(--t-decoy)"></span>The trap here: ${decoys.map((d) => `<b>${esc(d.name)}</b>`).join(' and ')}. It sounds obscure, but everyone tries it.</p>` : ''}
-      ${rv.total ? `<p class="total-line"><span class="num">${rv.total}</span> answers on our list for this prompt.</p>` : ''}
+      ${rv.total ? `<button class="btn btn-ghost btn-block am-open" data-act="map">Explore all ${rv.total} answers</button>` : ''}
     </section>`;
 
   const stage = $('.play-stage', screen);
   const dock = $('.dock', screen);
-  const field = revealField(round.tierId, `${prompt.id}`);
   const node = html(`
     <div class="reveal tier-${esc(round.tierId)}">
       <p class="rv-prompt">${esc(prompt.prompt)}</p>
-      <figure class="rv-field"></figure>
+      <div class="rv-moment"></div>
       <div class="rv-result">
-        <h2 class="rv-answer${answer ? '' : ' is-miss'}">${answer ? esc(answer.name) : esc(endedText)}</h2>
+        <h2 class="rv-answer${answer ? '' : ' is-miss'}${isBust ? ' is-bust' : ''}">${answer ? esc(answer.name) : esc(endedText)}</h2>
         ${corrected ? `<p class="rv-corrected">Corrected from “${esc(corrected)}”</p>` : ''}
+        ${pushLine}
         <div class="rv-tier">${tierChip(tier)}<span class="rv-pts"><span class="plus">+</span><span class="num" data-pts>0</span></span></div>
         <p class="rv-blurb">${decoyHit
           ? `<b>${esc(answer.name)}</b> is the answer people reach for when they’re trying to be clever${answer.pop != null ? `, about ${pct(answer.pop)} of people say it` : ''}. Rare-sounding, but not rare.`
-          : esc(answer ? tier.blurb || BLURBS[round.tierId] || '' : (round.endedBy === 'strikes' ? 'Three guesses, none on our list.' : BLURBS.miss))}</p>
+          : esc(isBust ? 'Fortune favours the bold, but not this time. Bank it next time, or swing bigger.' : answer ? tier.blurb || BLURBS[round.tierId] || '' : (round.endedBy === 'strikes' ? 'Three guesses, none on our list.' : BLURBS.miss))}</p>
       </div>
       ${others}
     </div>`);
-  $('.rv-field', node).appendChild(field.svg);
   stage.replaceChildren(node);
+  $('.play', screen)?.classList.add('is-revealing');
   stage.scrollTop = 0;
   $('.progress', screen).outerHTML = progressDots();
 
   dock.className = 'dock dock-reveal';
-  dock.innerHTML = `<button class="btn btn-primary btn-block btn-lg" data-act="next" data-silent>${isLast ? 'See your results' : 'Next prompt'}<kbd class="kbd">Enter</kbd></button>`;
+  const nextLabel = isLast ? 'See your results' : 'Next prompt';
+  dock.innerHTML = `<button class="btn btn-primary btn-block btn-lg" data-act="next" data-silent><span class="next-label">Skip</span><kbd class="kbd">Enter</kbd></button>`;
   const nextBtn = $('[data-act="next"]', dock);
-  nextBtn.disabled = true;
-  setTimeout(() => { nextBtn.disabled = false; nextBtn.focus({ preventScroll: true }); }, instant || reducedMotion() ? 50 : 450);
+  const label = $('.next-label', nextBtn);
 
-  // Choreography: whoosh, dot flies out, lands with the tier sound.
+  // The Drift moment: your dot flies out by the points you just earned.
+  const total = g.totalScore();
+  const before = Math.max(0, total - (round.points || 0));
+  const scene = createDrift({
+    size: 'scene', seed: `drift-${session.mode}-${session.day ?? session.set}`,
+    onMilestone: () => { sfx('streak', { count: 0 }); haptic([20, 40, 30]); },
+  });
+  $('.rv-moment', node).appendChild(scene.el);
+  revealScene = scene;
+  scene.el.addEventListener('click', () => { if (moment) scene.skip(); });
   const pts = $('[data-pts]', node);
   const resEl = $('.rv-result', node);
-  const run = async () => {
-    if (answer) sfx('reveal');
-    await field.play({});
+  const settle = () => {
+    moment = null;
+    if (!node.isConnected) return;
     resEl.classList.add('in');
-    if (answer && field.dot?.isConnected) {
-      const rank = fx.rankOf(round.tierId);
-      const c = fx.center(field.dot);
-      const color = fx.tierColor(round.tierId);
-      fx.shockwave(c.x, c.y, { color, r0: 6, r1: 26 + rank * 9, width: 2, dur: 600 });
-      if (rank >= 3) fx.burst(c.x, c.y, { colors: [color, fx.tierColor('outlier')], count: 6 + rank * 4, speed: 2.4, life: 650, size: 2 });
-      if (instant) sfx(`accept-${round.tierId}`);
-    }
-    countUp(pts, round.points || 0, { ms: 500 });
+    countUp(pts, round.points || 0, { ms: 450 });
     node.classList.add('done');
+    label.textContent = nextLabel;
+    nextBtn.classList.add('is-ready');
+  };
+
+  if (resumed) {
+    scene.set(total);
+    setTint(total, { instant: true });
+    settle();
+    nextBtn.focus({ preventScroll: true });
+    return;
+  }
+  scene.set(before);
+  nextBtn.disabled = true;
+  setTimeout(() => { nextBtn.disabled = false; nextBtn.focus({ preventScroll: true }); }, 120);
+  moment = scene;
+
+  const run = async () => {
+    await sleep(reducedMotion() ? 0 : 140);
+    if (answer && (round.points || 0) > 0) {
+      const color = fx.tierColor(round.tierId);
+      scene.gain(round.push === 'won' ? `\u23eb +${round.points}` : `+${round.points}`, round.tierId === 'crowd' ? fx.cssVar('--ink-2') : color);
+      sfx('reveal');
+      let lastTick = before;
+      setTint(total);
+      await scene.travelTo(total, round.tierId, {
+        strength: 0.6 + fx.rankOf(round.tierId) * 0.25,
+        onProgress: (v) => { if (v - lastTick >= 7) { lastTick = v; sfx('type'); } },
+      });
+      if (!node.isConnected) return;
+      // landing: the tier's chime, haptics, a little pop of the HUD
+      sfx(`accept-${round.tierId}`);
+      haptic(fx.HAPTIC[round.tierId] ?? 15);
+      fx.pop($('.ds-total', scene.el), { from: 1, peak: 1.12, ms: 380 });
+    } else {
+      if (isBust) { sfx('timeout'); haptic([30, 50, 30]); }
+      await scene.driftBack({ caption: isBust ? `Bust \u2014 the +${round.bankedFrom?.points ?? 0} slipped away` : answer ? 'A small step' : 'Drifting with the crowd' });
+    }
+    settle();
   };
   run();
 }
@@ -873,6 +1112,7 @@ function showReveal(round, { instant = false } = {}) {
 function onNext() {
   const g = session?.game;
   if (!g) return;
+  if (moment) { moment.skip(); return; }
   const st = g.state;
   const isLast = st.roundIndex >= 6 || st.status === 'done';
   if (isLast) { if (st.status !== 'done') { try { g.next(); } catch { /* ignore */ } } return finish(); }
@@ -925,6 +1165,64 @@ function promptFor(rounds, prompts, i) {
   return (id && ctx.PROMPTS.find((p) => p.id === id)) || prompts[i] || null;
 }
 
+function pushSummary(rounds) {
+  const won = rounds.filter((r) => r.push === 'won').length;
+  const bust = rounds.filter((r) => r.push === 'bust').length;
+  const safe = rounds.filter((r) => r.push === 'safe').length;
+  if (!won && !bust && !safe) return '';
+  const parts = [won && `\u23eb ${won} won`, safe && `${safe} safe`, bust && `\ud83d\udca5 ${bust} bust`].filter(Boolean);
+  return `<p class="push-summary">You pushed your luck: ${parts.join(', ')}</p>`;
+}
+
+/** Answer Map for round i of the current session (live game or saved result). */
+function openRoundMap(i) {
+  const g = session?.game;
+  if (g?.answerMap) {
+    const map = g.answerMap(i);
+    const prompt = g.prompts[i];
+    if (map && prompt) return openAnswerMap(ctx, { prompt, map, round: g.state.rounds[i] });
+  }
+  const { rounds, prompts } = summaryData();
+  const prompt = promptFor(rounds, prompts, i);
+  if (!prompt) return null;
+  const r = rounds[i];
+  const yours = r ? (typeof r.answer === 'string' ? r.answer : r.answer?.name) : null;
+  return openAnswerMap(ctx, { prompt, map: buildAnswerMap(ctx, prompt, yours), round: r });
+}
+
+function openDayMap(day, i) {
+  const prompts = ctx.daily.promptsForDay(day, ctx.PROMPTS);
+  const r = dayResult(day);
+  const round = r?.rounds?.[i];
+  const prompt = (round?.promptId && ctx.PROMPTS.find((p) => p.id === round.promptId)) || prompts[i];
+  if (!prompt) return;
+  const yours = round ? (typeof round.answer === 'string' ? round.answer : round.answer?.name) : null;
+  openAnswerMap(ctx, { prompt, map: buildAnswerMap(ctx, prompt, yours), round });
+}
+
+/** Archive day: replay it, or (if you played it) explore each prompt's answers. */
+function openDayDialog(day) {
+  const r = dayResult(day);
+  if (!r) return startArchive(day);
+  const prompts = ctx.daily.promptsForDay(day, ctx.PROMPTS);
+  const rows = (r.rounds || []).map((rd, i) => {
+    const p = (rd.promptId && ctx.PROMPTS.find((x) => x.id === rd.promptId)) || prompts[i];
+    const t = ctx.tier(rd.tierId) || { id: rd.tierId, label: rd.tierId };
+    return `<li class="dd-row"><span class="dd-q">${esc(p?.prompt || '')}</span>${tierChip(t)}<button class="btn-text dd-map" data-act="day-map" data-day="${day}" data-i="${i}">Answers</button></li>`;
+  }).join('');
+  const date = ctx.daily.dateForDay(day);
+  const dlg = openDialog('dlg-day', `Puzzle ${day}`, `
+    <p class="lede">${esc(fmtDate(date, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }))}. You scored <b class="num">${resultScore(r) ?? 0}</b>.</p>
+    <ol class="dd-list">${rows}</ol>
+    <button class="btn btn-primary btn-block" data-act="archive-play" data-day="${day}" data-autofocus>Replay this puzzle</button>`);
+  dlg.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-act]');
+    if (!b) return;
+    if (b.dataset.act === 'archive-play') { dlg.close(); startArchive(day); }
+    if (b.dataset.act === 'day-map') openDayMap(day, Number(b.dataset.i));
+  });
+}
+
 function verdict(score, max) {
   const f = score / max;
   if (f >= 0.8) return 'You live out on the edge.';
@@ -953,6 +1251,8 @@ function renderSummary({ fresh }) {
         <span class="rr-main"><span class="rr-q">${esc(p?.prompt || '')}</span><span class="rr-a${a ? '' : ' is-miss'}">${a ? esc(a.name) : esc({ timeout: 'Out of time', pass: 'Passed', strikes: 'Out of guesses' }[r.endedBy] || 'No answer')}</span></span>
         ${tierChip(t)}
         <span class="rr-pts num">${r.points}</span>
+        ${r.push ? `<span class="rr-push rr-push-${r.push}" title="Pushed your luck: ${r.push}">${r.push === 'won' ? '\u23eb' : r.push === 'bust' ? '\ud83d\udca5' : 'safe'}</span>` : ''}
+        <button class="rr-map" data-act="round-map" data-i="${i}" aria-label="All answers for: ${esc(p?.prompt || '')}">Answers</button>
       </li>`;
   }).join('');
   const isDaily = session.mode === 'daily';
@@ -968,6 +1268,7 @@ function renderSummary({ fresh }) {
         ${session.streakUp ? `<p class="streak-pill"><span class="num">${session.streakUp}</span>-day streak</p>` : ''}
       </div>
       <ol class="strip" aria-label="Tier for each prompt">${strip}</ol>
+      ${pushSummary(rounds)}
       <figure class="sum-drift">
         <figcaption class="sum-drift-cap"><span>Your drift</span><button class="btn-text btn-replay" data-act="replay">Replay</button></figcaption>
       </figure>
@@ -992,7 +1293,8 @@ function renderSummary({ fresh }) {
   if (isDaily) startCountdown(node);
 
   // The Drift: retrace today's journey away from the crowd.
-  drift = createDrift({ orient: 'h', size: 'full', seed: `drift-sum-${session.day ?? session.set}`, onMilestone: () => sfx('streak', { count: 0 }) });
+  drift = createDrift({ size: 'scene', hud: false, seed: `drift-sum-${session.day ?? session.set}`, onMilestone: () => { sfx('streak', { count: 0 }); haptic(20); } });
+  drift.el.addEventListener('click', () => drift?.skip());
   $('.sum-drift', node).appendChild(drift.el);
   const total = $('[data-total]', node);
   const steps = [];

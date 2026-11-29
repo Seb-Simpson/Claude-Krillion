@@ -1,7 +1,7 @@
 // Game-feel effects: one shared particle canvas plus small WAAPI helpers.
 // Everything animates transform/opacity only, and becomes a no-op (or a plain
 // fade) under reduced motion.
-import { reducedMotion } from './util.js';
+import { reducedMotion, calmMotion } from './util.js';
 
 /* ---------------------------------------------------------------- */
 /* Colour helpers                                                    */
@@ -93,6 +93,7 @@ function kick() { if (!raf) raf = requestAnimationFrame(loop); }
  */
 export function burst(x, y, { colors = ['#f07a2a'], count = 20, speed = 6, spread = Math.PI * 2, angle = -Math.PI / 2, gravity = 0.16, life = 900, size = 3.2, drag = 0.94, delay = 0 } = {}) {
   if (reducedMotion() || count <= 0) return;
+  if (calmMotion()) { count = Math.min(10, Math.ceil(count * 0.25)); speed *= 0.6; size *= 0.9; }
   ensureCanvas();
   const now = performance.now() + delay;
   for (let i = 0; i < count; i++) {
@@ -112,6 +113,7 @@ export function burst(x, y, { colors = ['#f07a2a'], count = 20, speed = 6, sprea
 /** Expanding ring from (x, y). */
 export function shockwave(x, y, { color = '#f07a2a', r0 = 8, r1 = 120, width = 3, dur = 650, alpha = 0.85, delay = 0 } = {}) {
   if (reducedMotion()) return;
+  if (calmMotion()) r1 = r0 + (r1 - r0) * 0.6;
   ensureCanvas();
   rings.push({ x, y, color, r0, r1, width, dur, alpha, t0: performance.now() + delay });
   kick();
@@ -125,7 +127,7 @@ export { center };
 
 /** Decaying horizontal shake (translateX only). */
 export function shake(el, { amp = 8, ms = 420, axis = 'x' } = {}) {
-  if (!el || reducedMotion()) return;
+  if (!el || calmMotion()) return;
   const frames = [];
   const n = 8;
   for (let i = 0; i <= n; i++) {
@@ -212,3 +214,29 @@ export const HAPTIC = {
   rare: [24, 40, 30], obscure: [26, 34, 34, 34, 44], outlier: [30, 30, 30, 30, 40, 30, 80],
   reject: [28, 50, 28],
 };
+
+/** The banked points crack in two and fall away (Push Your Luck bust). */
+export function shatter(x, y, text, color) {
+  const halves = [0, 1].map((i) => {
+    const el = document.createElement('span');
+    el.className = 'fx-points fx-shard num';
+    el.textContent = text;
+    el.style.cssText = `left:${x}px;top:${y}px;color:${color};font-size:46px;clip-path:${i ? 'polygon(52% 0, 100% 0, 100% 100%, 40% 100%)' : 'polygon(0 0, 52% 0, 40% 100%, 0 100%)'};`;
+    document.body.appendChild(el);
+    return el;
+  });
+  if (reducedMotion()) {
+    halves.forEach((el) => el.animate([{ opacity: 1, transform: 'translate(-50%,-50%)' }, { opacity: 0, transform: 'translate(-50%,-50%)' }], { duration: 700, fill: 'forwards' }).onfinish = () => el.remove());
+    return;
+  }
+  const calm = calmMotion();
+  halves.forEach((el, i) => {
+    const dir = i ? 1 : -1;
+    el.animate([
+      { opacity: 0, transform: 'translate(-50%,-50%) scale(1.25)' },
+      { opacity: 1, transform: 'translate(-50%,-50%) scale(1)', offset: 0.18 },
+      { opacity: 1, transform: 'translate(-50%,-50%) scale(1)', offset: 0.34 },
+      { opacity: 0, transform: calm ? `translate(calc(-50% + ${dir * 14}px), -40%)` : `translate(calc(-50% + ${dir * 46}px), 10%) rotate(${dir * 24}deg)` },
+    ], { duration: 1150, easing: 'cubic-bezier(.5,0,.75,.4)', fill: 'forwards' }).onfinish = () => el.remove();
+  });
+}
