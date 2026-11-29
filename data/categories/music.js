@@ -510,6 +510,7 @@ export default [
       ["The Way Old Friends Do",1], ["I'm a Marionette",1], ["Information Blues",1], ["Gracias por la Música",1], ["Conociéndome, Conociéndote",1],
       ["Estoy Soñando",1], ["Se Me Está Escapando",1], ["Chiquitita (Spanish)",1], ["Fernando (Swedish)",1], ["Ring Ring (German)",1],
       ["Waterloo (Swedish)",1], ["Thank You for the Music (Spanish)",1],
+      ["Me and Bobby and Bobby's Brother", 1],
     ],
   },
   {
@@ -752,6 +753,7 @@ export default [
       ["Changing Faces",1], ["Mary Mary",1], ["Wild Orchid",1], ["The Mint Juleps",1], ["Birtha",1],
       ["Goldie and the Gingerbreads",1], ["The Liverbirds",1], ["The Pleasure Seekers",1], ["The Bobbettes",1], ["The Jaynetts",1],
       ["The Toys",1], ["The Blossoms",1], ["Danity Kane",1],
+      ["Shakespears Sister", 5],
     ],
   },
   {
@@ -791,6 +793,7 @@ export default [
       ["U-KISS",1], ["ZE:A",1], ["100%",1], ["MBLAQ",1], ["Boyfriend",1],
       ["History",1], ["Snuper",1], ["Topp Dogg",1], ["MyName",1], ["ONEUS",1],
       ["ONEWE",1], ["Verivery",1], ["Golden Child",1], ["A.C.E",1],
+      ["Brother Beyond", 3],
     ],
   },
   {
